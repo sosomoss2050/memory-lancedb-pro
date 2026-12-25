@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> 🚀 **我正在参加「B站AI创造公开赛」，会在 B 站持续更新自己的 Build in Public 过程，来 B 站看我的 AI 作品吧。**
+
+# 🚀 [Watch the Video Tutorial](https://www.bilibili.com/video/BV1zUf2BGEgn/)
+
 <div align="center">
 
 # 🧠 memory-lancedb-pro · 🦞OpenClaw Plugin
@@ -366,8 +371,8 @@ git clone https://github.com/CortexReach/memory-lancedb-pro-skill.git ~/.opencla
 [![YouTube Video](https://img.shields.io/badge/YouTube-Watch%20Now-red?style=for-the-badge&logo=youtube)](https://youtu.be/MtukF1C8epQ)
 **https://youtu.be/MtukF1C8epQ**
 
-[![Bilibili Video](https://img.shields.io/badge/Bilibili-Watch%20Now-00A1D6?style=for-the-badge&logo=bilibili&logoColor=white)](https://www.bilibili.com/video/BV1zUf2BGEgn/)
-**https://www.bilibili.com/video/BV1zUf2BGEgn/**
+[![Bilibili Video](https://img.shields.io/badge/Bilibili-Watch%20Now-00A1D6?style=for-the-badge&logo=bilibili&logoColor=white)](https://www.bilibili.com/video/BV1iWwtztEQf/)
+**https://www.bilibili.com/video/BV1iWwtztEQf/**
 
 ---
 

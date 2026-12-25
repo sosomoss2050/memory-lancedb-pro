@@ -395,13 +395,29 @@ const DEFAULT_REFLECTION_BOUNDARY_DERIVED_SUPPRESSION_MS = 120_000;
 const REFLECTION_FALLBACK_MARKER = "(fallback) Reflection generation failed; storing minimal pointer only.";
 const DIAG_BUILD_TAG = "memory-lancedb-pro-diag-20260308-0058";
 const requireFromHere = createRequire(import.meta.url);
-let embeddedPiRunnerPromise = null;
+// A plugin module can serve several register() contexts. SDK runners are bound
+// to their host API and must not outlive that owner through a module-wide cache.
+const embeddedRunnerStates = new WeakMap();
+const unscopedEmbeddedRunnerState = {
+    embeddedPiRunnerPromise: null, layer1FailureTimestamps: [],
+};
+function getEmbeddedRunnerState(api) {
+    // Preserve the no-argument diagnostic helpers; runtime callers pass their API.
+    if (!api)
+        return unscopedEmbeddedRunnerState;
+    let state = embeddedRunnerStates.get(api);
+    if (!state) {
+        state = { embeddedPiRunnerPromise: null, layer1FailureTimestamps: [] };
+        embeddedRunnerStates.set(api, state);
+    }
+    return state;
+}
 // Circuit breaker for Layer 1: after 3 consecutive failures within 5min, skip Layer 1
-const layer1FailureTimestamps = [];
 const LAYER1_FAILURE_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
 const LAYER1_FAILURE_THRESHOLD = 3;
 /** Reports a Layer 1 runner execution failure. Called by the caller when Layer 1 runner throws. */
-export function reportLayer1Failure() {
+export function reportLayer1Failure(api) {
+    const { layer1FailureTimestamps } = getEmbeddedRunnerState(api);
     const now = Date.now();
     layer1FailureTimestamps.push(now);
     // Keep only failures within the window
@@ -410,7 +426,8 @@ export function reportLayer1Failure() {
         layer1FailureTimestamps.shift();
     }
 }
-export function isLayer1CircuitOpen() {
+export function isLayer1CircuitOpen(api) {
+    const { layer1FailureTimestamps } = getEmbeddedRunnerState(api);
     const now = Date.now();
     const cutoff = now - LAYER1_FAILURE_WINDOW_MS;
     const recentFailures = layer1FailureTimestamps.filter((t) => t >= cutoff);
@@ -497,35 +514,34 @@ export function resolveEmbeddedRunnerExportName(candidate) {
     const record = candidate;
     return EMBEDDED_RUNNER_EXPORT_NAMES.find((name) => typeof record[name] === "function");
 }
-let resolvedEmbeddedRunnerKind;
-export function getEmbeddedRunnerExportName() {
-    return resolvedEmbeddedRunnerKind;
+export function getEmbeddedRunnerExportName(api) {
+    return getEmbeddedRunnerState(api).resolvedEmbeddedRunnerKind;
 }
-// The runner and its kind are cached together: a host surface seen later must
-// not relabel an already cached runner (a legacy runner needs the transcript
-// file, a current one refuses it).
+// Cache the runner and its kind together within the owning host API. A legacy
+// runner needs the transcript file; a current runner refuses it.
 // eslint-disable-next-line import/export
 export async function loadEmbeddedPiRunner(api) {
+    const state = getEmbeddedRunnerState(api);
     // Layer 1: 嘗試新 SDK API (with circuit breaker)
-    if (!embeddedPiRunnerPromise && !isLayer1CircuitOpen()) {
+    if (!state.embeddedPiRunnerPromise && !isLayer1CircuitOpen(api)) {
         const newApi = (api.runtime?.agent);
         const runnerName = resolveEmbeddedRunnerExportName(newApi);
         if (newApi && runnerName) {
             const runner = newApi[runnerName].bind(newApi);
-            resolvedEmbeddedRunnerKind = runnerName;
-            embeddedPiRunnerPromise = Promise.resolve({ runner, exportName: runnerName });
+            state.resolvedEmbeddedRunnerKind = runnerName;
+            state.embeddedPiRunnerPromise = Promise.resolve({ runner, exportName: runnerName });
         }
     }
     // Layer 2: Fallback 舊 extensionAPI.js
-    if (!embeddedPiRunnerPromise) {
-        embeddedPiRunnerPromise = (async () => {
+    if (!state.embeddedPiRunnerPromise) {
+        state.embeddedPiRunnerPromise = (async () => {
             const importErrors = [];
             for (const specifier of getExtensionApiImportSpecifiers()) {
                 try {
                     const mod = await import(specifier);
                     const runnerName = resolveEmbeddedRunnerExportName(mod);
                     if (runnerName) {
-                        resolvedEmbeddedRunnerKind = runnerName;
+                        state.resolvedEmbeddedRunnerKind = runnerName;
                         return { runner: mod[runnerName], exportName: runnerName };
                     }
                     importErrors.push(`${specifier}: runEmbeddedAgent export not found`);
@@ -540,12 +556,15 @@ export async function loadEmbeddedPiRunner(api) {
         })();
     }
     // F2 fix: restore retry-on-failure semantics removed in PR716
+    const pending = state.embeddedPiRunnerPromise;
     try {
-        return await embeddedPiRunnerPromise;
+        return await pending;
     }
     catch (err) {
-        embeddedPiRunnerPromise = null;
-        resolvedEmbeddedRunnerKind = undefined;
+        if (state.embeddedPiRunnerPromise === pending) {
+            state.embeddedPiRunnerPromise = null;
+            state.resolvedEmbeddedRunnerKind = undefined;
+        }
         throw err;
     }
 }
@@ -578,9 +597,22 @@ async function loadSelfImprovementReminderContent(workspaceDir) {
     }
 }
 function resolveAgentPrimaryModelRef(cfg, agentId) {
+    const primaryModelRef = (value) => {
+        const primary = typeof value === "string"
+            ? value
+            : value && typeof value === "object" ? value.primary : undefined;
+        return typeof primary === "string" && primary.trim() ? primary.trim() : undefined;
+    };
     try {
         const root = cfg;
         const agents = root.agents;
+        const entries = agents?.entries;
+        if (entries && typeof entries === "object" && !Array.isArray(entries) && Object.hasOwn(entries, agentId)) {
+            const entry = entries[agentId];
+            const primary = primaryModelRef(entry && typeof entry === "object" ? entry.model : undefined);
+            if (primary)
+                return primary;
+        }
         const list = agents?.list;
         if (Array.isArray(list)) {
             const found = list.find((x) => {
@@ -588,16 +620,12 @@ function resolveAgentPrimaryModelRef(cfg, agentId) {
                     return false;
                 return x.id === agentId;
             });
-            const model = found?.model;
-            const primary = model?.primary;
-            if (typeof primary === "string" && primary.trim())
-                return primary.trim();
+            const primary = primaryModelRef(found?.model);
+            if (primary)
+                return primary;
         }
         const defaults = agents?.defaults;
-        const defModel = defaults?.model;
-        const defPrimary = defModel?.primary;
-        if (typeof defPrimary === "string" && defPrimary.trim())
-            return defPrimary.trim();
+        return primaryModelRef(defaults?.model);
     }
     catch {
         // ignore
@@ -1344,6 +1372,16 @@ async function generateReflectionTextUnbounded(params) {
             const maybePayloads = result.payloads;
             return Array.isArray(maybePayloads) ? maybePayloads : [];
         })();
+        // The host can resolve a failed run with visible error/partial text.
+        // Reject that terminal result before treating any payload as a reflection.
+        const meta = result && typeof result === "object"
+            ? result.meta
+            : undefined;
+        if (meta?.error || meta?.aborted === true ||
+            meta?.modelFallbackStopReason === "agent_run_terminal_timeout" ||
+            payloads.some((payload) => payload && typeof payload === "object" && payload.isError === true)) {
+            throw new Error("Embedded reflection returned an unsuccessful terminal result");
+        }
         if (payloads.length > 0) {
             const firstWithText = payloads.find((p) => {
                 if (!p || typeof p !== "object")
@@ -1356,7 +1394,7 @@ async function generateReflectionTextUnbounded(params) {
     }
     catch (err) {
         // F1 fix: report Layer 1 runner execution failure to open circuit breaker
-        reportLayer1Failure();
+        reportLayer1Failure(params.api);
         errors.push(`embedded: ${err instanceof Error ? `${err.name}: ${err.message}` : String(err)}`);
     }
     finally {
@@ -1727,7 +1765,7 @@ export function _getRegisteredApisForTest() {
 //
 // We cannot guard at registration time because clearInternalHooks() is called
 // between the first and subsequent register() calls. Guard at handler invocation
-// instead, keyed on (handlerName, sessionKey, timestamp).
+// instead, keyed on (handlerName, sessionKey, runId, event identity).
 //
 /** Dedup guard: Set of already-processed hook event keys. */
 const _hookEventDedup = new Set();
@@ -1744,8 +1782,10 @@ function _dedupHookEvent(handlerName, event, ctx) {
         ? event.timestamp.getTime()
         : (typeof event?.timestamp === "number"
             ? event.timestamp
-            : (typeof event?.prompt === "string" ? event.prompt : Date.now()));
-    const key = `${handlerName}:${sk}:${ts}`;
+            : (typeof event?.prompt === "string" ? sha256Hex(event.prompt) : Date.now()));
+    // shortcut: Hosts without runId still deduplicate repeated session/prompt pairs until they expose invocation IDs.
+    const runId = typeof ctx?.runId === "string" ? ctx.runId : "";
+    const key = JSON.stringify([handlerName, sk, runId, ts]);
     if (_hookEventDedup.has(key))
         return true; // duplicate — skip
     _hookEventDedup.add(key);
